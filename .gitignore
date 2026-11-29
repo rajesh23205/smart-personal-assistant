@@ -1,0 +1,25 @@
+@'
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+
+# Frontend
+node_modules/
+dist/
+build/
+
+# Local databases and runtime files
+*.db
+*.sqlite
+*.sqlite3
+chroma/
+
+# IDE and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+'@ | Set-Content .gitignore
