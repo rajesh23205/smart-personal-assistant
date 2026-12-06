@@ -1,9 +1,17 @@
-from typing import Literal, TypedDict
+import operator
+from datetime import datetime
+from typing import Annotated, Literal, TypedDict
 
 from dotenv import load_dotenv
 from langchain_openai import ChatOpenAI
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
-from pydantic import BaseModel
+from pydantic import (
+    BaseModel,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 load_dotenv()
 
@@ -19,17 +27,69 @@ class IntentResponse(BaseModel):
     ]
 
 
+class ReminderDetails(BaseModel):
+    task: str | None = None
+    date: str | None = None
+    time: str | None = None
+
+    @field_validator("date")
+    @classmethod
+    def validate_date(cls, value):
+        if value is None:
+            return value
+
+        reminder_date = datetime.strptime(value, "%Y-%m-%d").date()
+        today = datetime.now().date()
+
+        if reminder_date < today:
+            raise ValueError("Reminder date cannot be in the past")
+
+        return value
+
+    @field_validator("time")
+    @classmethod
+    def validate_time(cls, value):
+        if value is None:
+            return value
+
+        datetime.strptime(value, "%H:%M")
+
+        return value
+
+    @model_validator(mode="after")
+    def validate_reminder_datetime(self):
+        if self.date is None or self.time is None:
+            return self
+
+        reminder_datetime = datetime.strptime(
+            f"{self.date} {self.time}", "%Y-%m-%d %H:%M"
+        )
+
+        current_datetime = datetime.now()
+
+        if reminder_datetime < current_datetime:
+            raise ValueError("Reminder date and time cannot be in the past")
+
+        return self
+
+
 class AgentState(TypedDict):
     user_message: str
     intent: str
     response: str
+    conversation_history: Annotated[list, operator.add]
+    pending_action: str | None
+    reminder_details: dict | None
 
 
 # Initialize LLM
 llm = ChatOpenAI(model="gpt-4.1-mini")
 
+checkpointer = InMemorySaver()
+
 # Tell the LLM to return structured output
 structured_llm = llm.with_structured_output(IntentResponse)
+reminder_llm = llm.with_structured_output(ReminderDetails)
 
 
 # Node 1: Identify user intent
@@ -37,45 +97,38 @@ structured_llm = llm.with_structured_output(IntentResponse)
 
 def understand_request(state: AgentState):
 
+    conversation = ""
+
+    for message in state["conversation_history"]:
+        conversation += f"{message['role']}: {message['content']}\n"
+
     prompt = f"""
     You are an intent classification assistant.
 
-    Identify what the user wants.
+    Use the conversation history to understand the user's latest message.
+
+    Conversation history:
+    {conversation}
+
+    Current user message:
+    {state["user_message"]}
+
+    Identify the user's intent.
 
     Available intents:
-
-    1. schedule_meeting:
-        The user wants to schedule, arrange, or reschedule a meeting.
-
-    2. create_reminder:
-        The user wants to remember something or receive a reminder.
-
-    3. search_documents:
-        The user wants to search, find, or retrieve documents.
-
-    4. clarification_required:
-        The user's message is too vague or unclear to identify
-        what action they want.
-
-        Examples:
-        - "Help me with something."
-        - "I need to do something tomorrow."
-        - "Can you take care of my work?"
-
-        Use this intent when you cannot confidently determine
-        which action the user wants.
-
-    5. general_query:
-        The user asks a general knowledge question or requests
-        information that does not require meeting scheduling,
-        reminder creation, or document retrieval.
-
-    User message: {state["user_message"]}
+    - schedule_meeting
+    - create_reminder
+    - search_documents
+    - general_query
+    - clarification_required
     """
 
     response = structured_llm.invoke(prompt)
 
-    return {"intent": response.intent}
+    return {
+        "intent": response.intent,
+        "conversation_history": [{"role": "user", "content": state["user_message"]}],
+    }
 
 
 # Node 2: Handle meeting requests
@@ -85,7 +138,14 @@ def schedule_meeting(state: AgentState):
 
 # Node 3: Handle reminder requests
 def create_reminder(state: AgentState):
-    return {"response": "Reminder creation workflow will start."}
+    message = "What would you like me to remind you about?"
+
+    return {
+        "response": message,
+        "pending_action": "create_reminder",
+        "reminder_details": None,
+        "conversation_history": [{"role": "assistant", "content": message}],
+    }
 
 
 # Node 4: Handle document requests
@@ -94,7 +154,16 @@ def search_documents(state: AgentState):
 
 
 def clarification_required(state: AgentState):
-    return {"response": "Please clarify what you would like me to do."}
+    message = (
+        "Sure! What would you like me to help you with? "
+        "I can schedule a meeting, create a reminder, "
+        "or search for a document."
+    )
+
+    return {
+        "response": message,
+        "conversation_history": [{"role": "assistant", "content": message}],
+    }
 
 
 # Node 5: Handle general questions
@@ -107,6 +176,131 @@ def route_request(state: AgentState):
     return state["intent"]
 
 
+def handle_pending_reminder(state: AgentState):
+
+    current_datetime = datetime.now().astimezone().isoformat()
+
+    # Get previously collected reminder details
+    existing_details = state.get("reminder_details") or {}
+
+    prompt = f"""
+    You are a reminder information extraction assistant.
+
+    Extract these fields:
+    - task
+    - date
+    - time
+
+    Current date and time:
+    {current_datetime}
+
+    Previously collected reminder details:
+    {existing_details}
+
+    Latest user message:
+    {state["user_message"]}
+
+    Instructions:
+    - Use both previously collected details and the latest message.
+    - Preserve previously collected values unless the user changes them.
+    - Convert relative dates into YYYY-MM-DD.
+    - Convert time into 24-hour HH:MM format.
+    - Return null for information that is still missing.
+    - Never invent information.
+
+    IMPORTANT:
+    If the user explicitly provides a time that looks like a time
+    but is invalid, preserve the original value instead of returning null.
+
+    For example:
+    - "25:00" should return "25:00"
+    - "10:75" should return "10:75"
+
+    Do not silently discard invalid values.
+    Let the Pydantic validator validate them.
+    """
+
+    try:
+        reminder = reminder_llm.invoke(prompt)
+        reminder_details = reminder.model_dump()
+
+    except ValidationError as error:
+        invalid_fields = {item["loc"][0] for item in error.errors() if item["loc"]}
+
+        if "date" in invalid_fields and "time" in invalid_fields:
+            message = (
+                "The date and time are invalid. "
+                "Please provide a valid future date and time."
+            )
+
+        elif "date" in invalid_fields:
+            message = (
+                "That date is invalid or in the past. "
+                "Please provide a valid date today or later."
+            )
+
+        elif "time" in invalid_fields:
+            message = (
+                "That time is invalid. Please provide a valid time in HH:MM format."
+            )
+
+        else:
+            message = "Some reminder details are invalid. Please try again."
+
+        return {
+            "response": message,
+            "reminder_details": existing_details,
+            "pending_action": "create_reminder",
+            "conversation_history": [
+                {"role": "user", "content": state["user_message"]},
+                {"role": "assistant", "content": message},
+            ],
+        }
+
+    # Identify missing information
+    missing_fields = [
+        field for field in ["task", "date", "time"] if not reminder_details.get(field)
+    ]
+
+    if missing_fields:
+        if "task" in missing_fields:
+            message = "What would you like me to be reminded about?"
+        elif "date" in missing_fields and "time" in missing_fields:
+            message = "What date and time should I set for this reminder?"
+        elif "date" in missing_fields:
+            message = "What date should I set for this reminder?"
+        else:
+            message = "What time should I set for this reminder?"
+
+        pending_action = "create_reminder"
+
+    else:
+        message = (
+            f"Your reminder is: {reminder_details['task']} "
+            f"on {reminder_details['date']} "
+            f"at {reminder_details['time']}."
+        )
+
+        pending_action = None
+
+    return {
+        "response": message,
+        "reminder_details": reminder_details,
+        "pending_action": pending_action,
+        "conversation_history": [
+            {"role": "user", "content": state["user_message"]},
+            {"role": "assistant", "content": message},
+        ],
+    }
+
+
+def route_by_pending_action(state: AgentState):
+    if state["pending_action"] == "create_reminder":
+        return "handle_pending_reminder"
+
+    return "understand_request"
+
+
 # Build graph
 builder = StateGraph(AgentState)
 
@@ -116,8 +310,16 @@ builder.add_node("create_reminder", create_reminder)
 builder.add_node("search_documents", search_documents)
 builder.add_node("clarification_required", clarification_required)
 builder.add_node("general_response", general_response)
+builder.add_node("handle_pending_reminder", handle_pending_reminder)
 
-builder.add_edge(START, "understand_request")
+builder.add_conditional_edges(
+    START,
+    route_by_pending_action,
+    {
+        "understand_request": "understand_request",
+        "handle_pending_reminder": "handle_pending_reminder",
+    },
+)
 
 builder.add_conditional_edges(
     "understand_request",
@@ -136,15 +338,65 @@ builder.add_edge("create_reminder", END)
 builder.add_edge("search_documents", END)
 builder.add_edge("clarification_required", END)
 builder.add_edge("general_response", END)
+builder.add_edge("handle_pending_reminder", END)
 
-graph = builder.compile()
+# graph = builder.compile()
+graph = builder.compile(checkpointer=checkpointer)
 
-# user_message = "Help me with something."
-# user_message = "I need to do something tomorrow."
-# user_message = "Can you take care of my work?"
-# user_message = "Find my meeting notes from yesterday"
-user_message = "Arrange a discussion with John"
 
-result = graph.invoke({"user_message": user_message})
+def main():
+    # Identify the conversation
+    config = {"configurable": {"thread_id": "conversation_101"}}
+    config2 = {"configurable": {"thread_id": "conversation_202"}}
+    # First message
+    result1 = graph.invoke(
+        {
+            "user_message": "I want to create a reminder.",
+            "conversation_history": [],
+            "pending_action": None,
+            "reminder_details": None,
+        },
+        config=config,
+    )
+    print("First result:", result1)
 
-print(result)
+    # Second message in the same conversation
+    result2 = graph.invoke({"user_message": "Submit my project."}, config=config)
+    print("Second result:", result2)
+
+    result3 = graph.invoke({"user_message": "Tomorrow at 25:00"}, config=config)
+    print("Third result:", result3)
+
+    result4 = graph.invoke(
+        {"user_message": "I want to create another reminder."}, config=config
+    )
+
+    print("Fourth result:", result4)
+
+    result5 = graph.invoke(
+        {"user_message": "Attend the team meeting on Monday at 3 PM."}, config=config
+    )
+
+    print("Fifth result:", result5)
+
+    result6 = graph.invoke(
+        {
+            "user_message": "Hello, I want to create a reminder.",
+            "conversation_history": [],
+            "pending_action": None,
+            "reminder_details": None,
+        },
+        config=config2,
+    )
+
+    print("Separate conversation:", result6)
+
+    print("Conversation 202:", graph.get_state(config2).values)
+    # Retrieve saved state
+    saved_state = graph.get_state(config)
+
+    print("Saved state:", saved_state.values)
+
+
+if __name__ == "__main__":
+    main()
