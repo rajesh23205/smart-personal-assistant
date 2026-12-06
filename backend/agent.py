@@ -225,9 +225,20 @@ def handle_pending_reminder(state: AgentState):
         reminder_details = reminder.model_dump()
 
     except ValidationError as error:
-        invalid_fields = {item["loc"][0] for item in error.errors() if item["loc"]}
+        errors = error.errors()
 
-        if "date" in invalid_fields and "time" in invalid_fields:
+        invalid_fields = {item["loc"][0] for item in errors if item["loc"]}
+
+        # Check whether Pydantic reported a model-level error
+        has_model_error = any(not item["loc"] for item in errors)
+
+        if has_model_error:
+            message = (
+                "That date and time have already passed. "
+                "Please provide a future date and time."
+            )
+
+        elif "date" in invalid_fields and "time" in invalid_fields:
             message = (
                 "The date and time are invalid. "
                 "Please provide a valid future date and time."
