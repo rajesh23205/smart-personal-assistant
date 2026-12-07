@@ -3,6 +3,7 @@ from datetime import datetime
 from typing import Annotated, Literal, TypedDict
 
 from dotenv import load_dotenv
+from langchain_core.tools import tool
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
@@ -13,10 +14,30 @@ from pydantic import (
     model_validator,
 )
 
+from database import save_reminder
+
 load_dotenv()
 
 
-# Define the expected output structure
+# --------------------------------------------------
+# LangChain Tool: Save reminder in SQLite
+# --------------------------------------------------
+
+
+@tool
+def create_reminder_tool(task: str, reminder_date: str, reminder_time: str) -> str:
+    """Create and save a reminder with a task, date, and time."""
+
+    reminder_id = save_reminder(task, reminder_date, reminder_time)
+
+    return f"Reminder created successfully. Reminder ID: {reminder_id}"
+
+
+# --------------------------------------------------
+# Pydantic Models
+# --------------------------------------------------
+
+
 class IntentResponse(BaseModel):
     intent: Literal[
         "schedule_meeting",
@@ -73,6 +94,11 @@ class ReminderDetails(BaseModel):
         return self
 
 
+# --------------------------------------------------
+# Agent State
+# --------------------------------------------------
+
+
 class AgentState(TypedDict):
     user_message: str
     intent: str
@@ -82,17 +108,21 @@ class AgentState(TypedDict):
     reminder_details: dict | None
 
 
-# Initialize LLM
+# --------------------------------------------------
+# Initialize LLM and Checkpointer
+# --------------------------------------------------
+
 llm = ChatOpenAI(model="gpt-4.1-mini")
 
 checkpointer = InMemorySaver()
 
-# Tell the LLM to return structured output
 structured_llm = llm.with_structured_output(IntentResponse)
 reminder_llm = llm.with_structured_output(ReminderDetails)
 
 
-# Node 1: Identify user intent
+# --------------------------------------------------
+# Node 1: Understand User Request
+# --------------------------------------------------
 
 
 def understand_request(state: AgentState):
@@ -131,13 +161,22 @@ def understand_request(state: AgentState):
     }
 
 
-# Node 2: Handle meeting requests
+# --------------------------------------------------
+# Node 2: Handle Meeting Requests
+# --------------------------------------------------
+
+
 def schedule_meeting(state: AgentState):
     return {"response": "Meeting scheduling workflow will start."}
 
 
-# Node 3: Handle reminder requests
-def create_reminder(state: AgentState):
+# --------------------------------------------------
+# Node 3: Handle Reminder Requests
+# --------------------------------------------------
+
+
+def create_reminder_node(state: AgentState):
+
     message = "What would you like me to remind you about?"
 
     return {
@@ -148,12 +187,22 @@ def create_reminder(state: AgentState):
     }
 
 
-# Node 4: Handle document requests
+# --------------------------------------------------
+# Node 4: Handle Document Requests
+# --------------------------------------------------
+
+
 def search_documents(state: AgentState):
     return {"response": "Document search workflow will start."}
 
 
+# --------------------------------------------------
+# Handle Clarification
+# --------------------------------------------------
+
+
 def clarification_required(state: AgentState):
+
     message = (
         "Sure! What would you like me to help you with? "
         "I can schedule a meeting, create a reminder, "
@@ -166,21 +215,33 @@ def clarification_required(state: AgentState):
     }
 
 
-# Node 5: Handle general questions
+# --------------------------------------------------
+# Node 5: Handle General Questions
+# --------------------------------------------------
+
+
 def general_response(state: AgentState):
     return {"response": "I can help you with general questions."}
 
 
-# Routing function
+# --------------------------------------------------
+# Routing Function
+# --------------------------------------------------
+
+
 def route_request(state: AgentState):
     return state["intent"]
+
+
+# --------------------------------------------------
+# Handle Multi-turn Reminder Conversation
+# --------------------------------------------------
 
 
 def handle_pending_reminder(state: AgentState):
 
     current_datetime = datetime.now().astimezone().isoformat()
 
-    # Get previously collected reminder details
     existing_details = state.get("reminder_details") or {}
 
     prompt = f"""
@@ -229,7 +290,6 @@ def handle_pending_reminder(state: AgentState):
 
         invalid_fields = {item["loc"][0] for item in errors if item["loc"]}
 
-        # Check whether Pydantic reported a model-level error
         has_model_error = any(not item["loc"] for item in errors)
 
         if has_model_error:
@@ -276,23 +336,21 @@ def handle_pending_reminder(state: AgentState):
     if missing_fields:
         if "task" in missing_fields:
             message = "What would you like me to be reminded about?"
+
         elif "date" in missing_fields and "time" in missing_fields:
             message = "What date and time should I set for this reminder?"
+
         elif "date" in missing_fields:
             message = "What date should I set for this reminder?"
+
         else:
             message = "What time should I set for this reminder?"
 
         pending_action = "create_reminder"
 
     else:
-        message = (
-            f"Your reminder is: {reminder_details['task']} "
-            f"on {reminder_details['date']} "
-            f"at {reminder_details['time']}."
-        )
-
-        pending_action = None
+        message = "All reminder details collected successfully."
+        pending_action = "save_reminder"
 
     return {
         "response": message,
@@ -305,23 +363,64 @@ def handle_pending_reminder(state: AgentState):
     }
 
 
+def save_reminder_node(state: AgentState):
+
+    reminder_details = state["reminder_details"]
+
+    result = create_reminder_tool.invoke(
+        {
+            "task": reminder_details["task"],
+            "reminder_date": reminder_details["date"],
+            "reminder_time": reminder_details["time"],
+        }
+    )
+
+    return {
+        "response": result,
+        "pending_action": None,
+        "conversation_history": [{"role": "assistant", "content": result}],
+    }
+
+
+# --------------------------------------------------
+# Route Based on Pending Action
+# --------------------------------------------------
+
+
 def route_by_pending_action(state: AgentState):
+
     if state["pending_action"] == "create_reminder":
         return "handle_pending_reminder"
+
+    if state["pending_action"] == "save_reminder":
+        return "save_reminder_node"
 
     return "understand_request"
 
 
-# Build graph
+def route_after_reminder_details(state: AgentState):
+
+    if state["pending_action"] == "save_reminder":
+        return "save_reminder_node"
+
+    return "end"
+
+
+# --------------------------------------------------
+# Build LangGraph
+# --------------------------------------------------
+
 builder = StateGraph(AgentState)
 
 builder.add_node("understand_request", understand_request)
 builder.add_node("schedule_meeting", schedule_meeting)
-builder.add_node("create_reminder", create_reminder)
+builder.add_node("create_reminder", create_reminder_node)
 builder.add_node("search_documents", search_documents)
 builder.add_node("clarification_required", clarification_required)
 builder.add_node("general_response", general_response)
 builder.add_node("handle_pending_reminder", handle_pending_reminder)
+builder.add_node("save_reminder_node", save_reminder_node)
+
 
 builder.add_conditional_edges(
     START,
@@ -331,6 +430,7 @@ builder.add_conditional_edges(
         "handle_pending_reminder": "handle_pending_reminder",
     },
 )
+
 
 builder.add_conditional_edges(
     "understand_request",
@@ -344,22 +444,107 @@ builder.add_conditional_edges(
     },
 )
 
+builder.add_conditional_edges(
+    "handle_pending_reminder",
+    route_after_reminder_details,
+    {
+        "save_reminder_node": "save_reminder_node",
+        "end": END,
+    },
+)
+
 builder.add_edge("schedule_meeting", END)
 builder.add_edge("create_reminder", END)
 builder.add_edge("search_documents", END)
 builder.add_edge("clarification_required", END)
 builder.add_edge("general_response", END)
-builder.add_edge("handle_pending_reminder", END)
+builder.add_edge("save_reminder_node", END)
 
-# graph = builder.compile()
+
 graph = builder.compile(checkpointer=checkpointer)
 
 
+# --------------------------------------------------
+# Main Function
+# --------------------------------------------------
+
+
+# def main():
+
+#     # Conversation configurations
+#     config = {"configurable": {"thread_id": "conversation_101"}}
+
+#     config2 = {"configurable": {"thread_id": "conversation_202"}}
+
+#     # First message
+#     result1 = graph.invoke(
+#         {
+#             "user_message": "I want to create a reminder.",
+#             "conversation_history": [],
+#             "pending_action": None,
+#             "reminder_details": None,
+#         },
+#         config=config,
+#     )
+
+#     print("First result:", result1)
+
+#     # Second message
+#     result2 = graph.invoke(
+#         {"user_message": "Submit my project."},
+#         config=config,
+#     )
+
+#     print("Second result:", result2)
+
+#     # Third message
+#     result3 = graph.invoke(
+#         {"user_message": "Tomorrow at 25:00"},
+#         config=config,
+#     )
+
+#     print("Third result:", result3)
+
+#     # Fourth message
+#     result4 = graph.invoke(
+#         {"user_message": "I want to create another reminder."},
+#         config=config,
+#     )
+
+#     print("Fourth result:", result4)
+
+#     # Fifth message
+#     result5 = graph.invoke(
+#         {"user_message": "Attend the team meeting on Monday at 3 PM."},
+#         config=config,
+#     )
+
+#     print("Fifth result:", result5)
+
+#     # Separate conversation
+#     result6 = graph.invoke(
+#         {
+#             "user_message": "Hello, I want to create a reminder.",
+#             "conversation_history": [],
+#             "pending_action": None,
+#             "reminder_details": None,
+#         },
+#         config=config2,
+#     )
+
+#     print("Separate conversation:", result6)
+
+#     print("Conversation 202:", graph.get_state(config2).values)
+
+#     saved_state = graph.get_state(config)
+
+#     print("Saved state:", saved_state.values)
+
+
 def main():
-    # Identify the conversation
-    config = {"configurable": {"thread_id": "conversation_101"}}
-    config2 = {"configurable": {"thread_id": "conversation_202"}}
-    # First message
+
+    config = {"configurable": {"thread_id": "reminder_test_001"}}
+
     result1 = graph.invoke(
         {
             "user_message": "I want to create a reminder.",
@@ -369,44 +554,22 @@ def main():
         },
         config=config,
     )
-    print("First result:", result1)
 
-    # Second message in the same conversation
-    result2 = graph.invoke({"user_message": "Submit my project."}, config=config)
-    print("Second result:", result2)
+    print("First response:", result1["response"])
 
-    result3 = graph.invoke({"user_message": "Tomorrow at 25:00"}, config=config)
-    print("Third result:", result3)
-
-    result4 = graph.invoke(
-        {"user_message": "I want to create another reminder."}, config=config
+    result2 = graph.invoke(
+        {"user_message": "Complete AI Agent project"},
+        config=config,
     )
 
-    print("Fourth result:", result4)
+    print("Second response:", result2["response"])
 
-    result5 = graph.invoke(
-        {"user_message": "Attend the team meeting on Monday at 3 PM."}, config=config
+    result3 = graph.invoke(
+        {"user_message": "December 12, 2026 at 6 PM"},
+        config=config,
     )
 
-    print("Fifth result:", result5)
-
-    result6 = graph.invoke(
-        {
-            "user_message": "Hello, I want to create a reminder.",
-            "conversation_history": [],
-            "pending_action": None,
-            "reminder_details": None,
-        },
-        config=config2,
-    )
-
-    print("Separate conversation:", result6)
-
-    print("Conversation 202:", graph.get_state(config2).values)
-    # Retrieve saved state
-    saved_state = graph.get_state(config)
-
-    print("Saved state:", saved_state.values)
+    print("Third response:", result3["response"])
 
 
 if __name__ == "__main__":

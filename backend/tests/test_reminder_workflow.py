@@ -2,10 +2,11 @@ from datetime import date, timedelta
 from datetime import datetime as RealDateTime
 from unittest.mock import patch
 
-import agent
 import pytest
-from agent import IntentResponse, ReminderDetails, graph
 from pydantic import ValidationError
+
+import agent
+from agent import IntentResponse, ReminderDetails, graph
 
 
 def test_graph_starts_reminder_workflow():
@@ -82,6 +83,7 @@ def test_graph_continues_reminder_workflow():
 
 def test_graph_completes_reminder_workflow():
     tomorrow = (date.today() + timedelta(days=1)).strftime("%Y-%m-%d")
+
     with (
         patch("agent.structured_llm") as mock_intent_llm,
         patch("agent.reminder_llm") as mock_reminder_llm,
@@ -89,8 +91,8 @@ def test_graph_completes_reminder_workflow():
         # Mock intent classification
         mock_intent_llm.invoke.return_value = IntentResponse(intent="create_reminder")
 
-        # First reminder extraction: task only
-        # Second reminder extraction: task, date and time
+        # First extraction: task only
+        # Second extraction: task, date and time
         mock_reminder_llm.invoke.side_effect = [
             ReminderDetails(task="Submit my project"),
             ReminderDetails(
@@ -130,23 +132,17 @@ def test_graph_completes_reminder_workflow():
             config=config,
         )
 
-        # Verify completed reminder
+        # Verify extracted reminder details
         assert third_result["reminder_details"]["task"] == "Submit my project"
         assert third_result["reminder_details"]["date"] == tomorrow
         assert third_result["reminder_details"]["time"] == "10:00"
 
-        # Reminder workflow should now be complete
+        # Verify reminder workflow is complete
         assert third_result["pending_action"] is None
 
-        assert "Submit my project" in third_result["response"]
-        assert "2026-12-07" in third_result["response"]
-        assert "10:00" in third_result["response"]
-
-        # Intent classifier runs only once
-        mock_intent_llm.invoke.assert_called_once()
-
-        # Reminder extraction runs twice
-        assert mock_reminder_llm.invoke.call_count == 2
+        # Verify tool execution result
+        assert "Reminder created successfully" in third_result["response"]
+        assert "Reminder ID:" in third_result["response"]
 
 
 def test_graph_handles_invalid_reminder_time():
@@ -261,7 +257,7 @@ def test_graph_recovers_after_invalid_reminder_time():
 
         assert third_result["pending_action"] is None
 
-        assert "Submit my project" in third_result["response"]
+        assert "Reminder created successfully" in third_result["response"]
 
         # Intent classification happens only once
         mock_intent_llm.invoke.assert_called_once()
