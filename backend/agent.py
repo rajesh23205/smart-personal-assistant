@@ -1,20 +1,21 @@
 import operator
 from datetime import datetime
 from typing import Annotated, Literal, TypedDict
-
+from langgraph.runtime import Runtime
+from database import save_reminder
 from dotenv import load_dotenv
 from langchain_core.tools import tool
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
+from langgraph.graph.message import add_messages
+from langgraph.prebuilt import ToolNode
 from pydantic import (
     BaseModel,
     ValidationError,
     field_validator,
     model_validator,
 )
-
-from database import save_reminder
 
 load_dotenv()
 
@@ -33,9 +34,24 @@ def create_reminder_tool(task: str, reminder_date: str, reminder_time: str) -> s
     return f"Reminder created successfully. Reminder ID: {reminder_id}"
 
 
+tools = [create_reminder_tool]
+
+tool_node = ToolNode(tools)
+
+
 # --------------------------------------------------
 # Pydantic Models
 # --------------------------------------------------
+
+
+class AgentState(TypedDict):
+    user_message: str
+    intent: str
+    response: str
+    conversation_history: Annotated[list, operator.add]
+    pending_action: str | None
+    reminder_details: dict | None
+    messages: Annotated[list, add_messages]
 
 
 class IntentResponse(BaseModel):
@@ -95,31 +111,25 @@ class ReminderDetails(BaseModel):
 
 
 # --------------------------------------------------
-# Agent State
-# --------------------------------------------------
-
-
-class AgentState(TypedDict):
-    user_message: str
-    intent: str
-    response: str
-    conversation_history: Annotated[list, operator.add]
-    pending_action: str | None
-    reminder_details: dict | None
-
-
-# --------------------------------------------------
 # Initialize LLM and Checkpointer
 # --------------------------------------------------
 
 llm = ChatOpenAI(model="gpt-4.1-mini")
+llm_with_tools = llm.bind_tools([create_reminder_tool])
 
 checkpointer = InMemorySaver()
 
 structured_llm = llm.with_structured_output(IntentResponse)
 reminder_llm = llm.with_structured_output(ReminderDetails)
 
+def call_model(state: AgentState):
 
+    response = llm_with_tools.invoke(state["messages"])
+
+    return {
+        "messages": [response]
+    }
+    
 # --------------------------------------------------
 # Node 1: Understand User Request
 # --------------------------------------------------
@@ -158,6 +168,14 @@ def understand_request(state: AgentState):
     return {
         "intent": response.intent,
         "conversation_history": [{"role": "user", "content": state["user_message"]}],
+    }
+
+
+def generate_final_response(state: AgentState):
+    response = llm.invoke(state["messages"])
+
+    return {
+        "messages": [response]
     }
 
 
@@ -541,36 +559,81 @@ graph = builder.compile(checkpointer=checkpointer)
 #     print("Saved state:", saved_state.values)
 
 
+# def main():
+
+#     config = {"configurable": {"thread_id": "reminder_test_001"}}
+
+#     result1 = graph.invoke(
+#         {
+#             "user_message": "I want to create a reminder.",
+#             "conversation_history": [],
+#             "pending_action": None,
+#             "reminder_details": None,
+#         },
+#         config=config,
+#     )
+
+#     print("First response:", result1["response"])
+
+#     result2 = graph.invoke(
+#         {"user_message": "Complete AI Agent project"},
+#         config=config,
+#     )
+
+#     print("Second response:", result2["response"])
+
+#     result3 = graph.invoke(
+#         {"user_message": "December 12, 2026 at 6 PM"},
+#         config=config,
+#     )
+
+#     print("Third response:", result3["response"])
+
+
+# def main():
+#     response = llm_with_tools.invoke(
+#         "Create a reminder to complete my AI Agent project "
+#         "on December 12, 2026 at 6 PM."
+#     )
+
+#     print("LLM response:", response)
+#     print("Tool calls:", response.tool_calls)
+
+
+
 def main():
+    # Step 1: Ask the LLM to select a tool
+    model_result = call_model({
+        "messages": [
+            {
+                "role": "user",
+                "content": (
+                    "Create a reminder to test ToolNode execution "
+                    "on December 13, 2026 at 7 PM."
+                )
+            }
+        ]
+    })
 
-    config = {"configurable": {"thread_id": "reminder_test_001"}}
-
-    result1 = graph.invoke(
-        {
-            "user_message": "I want to create a reminder.",
-            "conversation_history": [],
-            "pending_action": None,
-            "reminder_details": None,
-        },
-        config=config,
+    # Step 2: Execute the selected tool
+    tool_result = tool_node.invoke(
+        model_result,
+        runtime=Runtime()
     )
 
-    print("First response:", result1["response"])
+    print("Tool execution result:", tool_result)
 
-    result2 = graph.invoke(
-        {"user_message": "Complete AI Agent project"},
-        config=config,
-    )
+    # Step 3: Send tool result back to the LLM
+    messages = model_result["messages"] + tool_result["messages"]
 
-    print("Second response:", result2["response"])
+    # Step 4: Generate final response
+    final_result = generate_final_response({
+        "messages": messages
+    })
 
-    result3 = graph.invoke(
-        {"user_message": "December 12, 2026 at 6 PM"},
-        config=config,
-    )
-
-    print("Third response:", result3["response"])
+    print("Final response:", final_result["messages"][-1].content)
 
 
 if __name__ == "__main__":
     main()
+
